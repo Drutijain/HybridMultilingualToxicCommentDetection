@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Detoxify Comment Inspector",
+  "description": "Analyze selected comments on social media and show toxicity severity plus highlighted words.",
+  "version": "1.0",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["modal.css"]
+    }
+  ]
+}

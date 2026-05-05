@@ -233,6 +233,11 @@ def cli_main():
         ckpt_path=args.resume,
     )
 
+    validation_results = trainer.validate(model=model, dataloaders=valid_data_loader, verbose=False)
+    print("Validation results:")
+    for result in validation_results:
+        print(result)
+
 
 if __name__ == "__main__":
     cli_main()

@@ -282,7 +282,9 @@ unzip jigsaw-multilingual-toxic-comment-classification.zip -d jigsaw-multilingua
 # combine test.csv and test_labels.csv
 python preprocessing_utils.py --test_csv jigsaw_data/jigsaw-toxic-comment-classification-challenge/test.csv --update_test
 
-python train.py --config configs/Toxic_comment_classification_BERT.json
+# if you only have the train set, use a held-out validation split instead
+# this config now points to train.csv in the repo root
+python train.py --config configs/Toxic_comment_classification_BERT_split.json
 ```
  ### Unintended Bias in Toxicicity Challenge
 

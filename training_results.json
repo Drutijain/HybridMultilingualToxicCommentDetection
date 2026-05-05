@@ -1,0 +1,59 @@
+{
+  "model_config": {
+    "model_name": "unbiased",
+    "device": "cpu",
+    "train_limit": 500,
+    "test_limit": 1000,
+    "split_ratio": 0.2,
+    "random_seed": 42
+  },
+  "dataset_info": {
+    "total_samples": 282,
+    "train_samples": 225,
+    "test_samples": 57,
+    "split_ratio": 0.2
+  },
+  "calibration": {
+    "best_threshold": 0.32,
+    "train_accuracy": 0.9822,
+    "calibration_bias": 0.0355
+  },
+  "training_metrics": {
+    "accuracy": 0.9778,
+    "precision": 0.9048,
+    "recall": 0.8636,
+    "f1": 0.8837,
+    "specificity": 0.9901,
+    "balanced_accuracy": 0.9269,
+    "tp": 19,
+    "tn": 201,
+    "fp": 2,
+    "fn": 3,
+    "threshold": 0.32,
+    "rows_used": 225
+  },
+  "test_metrics": {
+    "accuracy": 0.9298,
+    "precision": 1.0,
+    "recall": 0.4286,
+    "f1": 0.6,
+    "specificity": 1.0,
+    "balanced_accuracy": 0.7143,
+    "tp": 3,
+    "tn": 50,
+    "fp": 0,
+    "fn": 4,
+    "threshold": 0.32,
+    "rows_used": 57
+  },
+  "confusion_matrix": {
+    "tp": 3,
+    "tn": 50,
+    "fp": 0,
+    "fn": 4
+  },
+  "plots_saved": [
+    "plots\\metrics_comparison.png",
+    "plots\\confusion_matrix.png"
+  ]
+}

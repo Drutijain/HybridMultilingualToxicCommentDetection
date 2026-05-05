@@ -1,0 +1,595 @@
+================================================================================
+Enhanced Toxic Comment Detection - Work Notes and Pseudocode
+================================================================================
+
+1) GOAL
+-------
+Extend existing Detoxify pipeline with:
+  a) Severity score (0-100 scale)
+  b) Most toxic word highlighting (with impact score)
+  c) Jigsaw train/test calibration + accuracy metrics (accuracy, precision, recall, F1)
+  d) Hinglish (Hindi-English mixed) support with word-by-word translation mapping
+
+
+2) HIGH-LEVEL ARCHITECTURE
+---------------------------
+Component: EnhancedDetoxify (Wrapper around existing Detoxify model)
+Location: enhanced_detoxify.py
+
+Design Principles:
+  - Reuse existing Detoxify model from the repository
+  - Keep all enhancements isolated in wrapper class
+  - Maintain backward compatibility with original Detoxify API
+  - Support multiple model types: original, unbiased, multilingual, original-small, unbiased-small
+  - Device agnostic: supports both CPU and GPU (cuda)
+
+
+3) SEVERITY SCORING (0-100 scale)
+----------------------------------
+PURPOSE: Convert raw model outputs into human-readable toxicity severity
+
+SEVERITY THRESHOLDS (3-Tier Classification System):
+  - 0-33:   LOW TOXIC (🟡 Yellow)       - Minor offensive content, light toxicity
+  - 34-66:  MODERATE TOXIC (🟠 Orange) - Significant toxic content, requires attention
+  - 67-100: HIGH TOXIC (🔴 Red)         - Severe toxicity, explicit harmful content
+
+NEGATION HANDLING (NEW FEATURE):
+  - Detects negation words: not, no, never, don't, isn't, aren't, won't, can't, etc.
+  - When negation is detected before toxic words (within 3-word window):
+    * Reduces toxicity score to 30% of original value
+    * Examples:
+      - "that was not bad" → LOW TOXIC (not high)
+      - "this is not an idiot" → LOW TOXIC (not high)
+      - "I don't hate you" → LOW TOXIC (not high)
+  - Helps reduce false positives on negated statements
+
+CONSERVATIVE LABEL WEIGHTS (Updated to reduce false positives):
+  - severe_toxicity:  0.30  (highest priority)
+  - toxicity:         0.35  (general toxic content)
+  - threat:           0.12  (explicit threats)
+  - obscene:          0.12  (profanity & vulgar language)
+  - insult:           0.08  (insulting comments)
+  - identity_attack:  0.03  (targeted identity attacks)
+
+PSEUDOCODE:
+  FUNCTION severity_score(comment_text):
+    raw_scores = model.predict(comment_text)
+    normalized_scores = normalize_to_0_1_range(raw_scores)
+    
+    toxicity_prob = 0.0
+    FOR each label in normalized_scores:
+      toxicity_prob += normalized_scores[label] * weights[label]
+    
+    # Apply calibration bias from training data
+    toxicity_prob += calibration_bias
+    toxicity_prob = clamp(toxicity_prob, 0.0, 1.0)  # ensure [0, 1]
+    
+    # NEW: Check for negation patterns
+    IF has_negation_near_toxic(comment_text):
+      toxicity_prob = toxicity_prob * 0.30  # reduce to 30% if negation detected
+      toxicity_prob = clamp(toxicity_prob, 0.0, 1.0)
+    
+    severity_score = toxicity_prob * 100  # scale to [0, 100]
+    is_toxic = (toxicity_prob >= calibrated_threshold)
+    
+    RETURN severity_score (0-100), is_toxic (boolean)
+  END
+
+NEGATION DETECTION PSEUDOCODE (NEW):
+  FUNCTION has_negation_near_toxic(text):
+    NEGATION_WORDS = {not, no, never, don't, doesn't, isn't, aren't, ...}
+    TOXIC_WORDS = {bad, horrible, terrible, awful, hate, stupid, idiot, ...}
+    
+    tokens = tokenize_and_lowercase(text)
+    negation_window = 3  # check within 3 words before
+    
+    FOR each token in tokens:
+      IF token in TOXIC_WORDS:
+        preceding_tokens = tokens[max(0, i-negation_window) : i]
+        IF any(neg_word in NEGATION_WORDS for neg_word in preceding_tokens):
+          RETURN true  # negation detected
+    
+    RETURN false
+  END
+
+CALIBRATION:
+  - calibrated_threshold: optimal threshold from training data (usually ~0.40-0.50)
+  - calibration_bias: adjustment factor (mean_true_labels - mean_predictions)
+
+
+4) MOST TOXIC WORD EXTRACTION
+------------------------------
+PURPOSE: Identify and highlight the specific word contributing most to toxicity
+
+APPROACH: Ablation-based - measure impact of removing each word
+
+PSEUDOCODE:
+  FUNCTION highlight_most_toxic_word(sentence):
+    base_score = severity_score(sentence)
+    tokens = tokenize(sentence)  # split into words
+    
+    best_token = ""
+    best_impact = -1.0
+    
+    FOR each token in tokens:
+      cleaned = remove_punctuation_lowercase(token)
+      
+      IF cleaned is empty:
+        CONTINUE  # skip punctuation-only tokens
+      
+      masked_sentence = sentence with token removed
+      masked_score = severity_score(masked_sentence)
+      
+      impact = base_score - masked_score
+      # Higher impact = word contributes more to toxicity
+      
+      IF impact > best_impact:
+        best_impact = impact
+        best_token = token  # keep original token (with punctuation/case)
+    
+    RETURN best_token, best_impact (rounded to 4 decimals)
+  END
+
+
+5) JIGSAW DATASET CALIBRATION AND EVALUATION
+---------------------------------------------
+PURPOSE: 
+  1. Find optimal toxicity threshold on training data
+  2. Compute calibration bias
+  3. Evaluate model performance on test data
+
+DATA FORMAT (Jigsaw CSV):
+  Required columns: comment_text, toxic, severe_toxic, obscene, threat, insult, identity_hate
+  Labels: 0 (not toxic in this category) or 1 (toxic in this category)
+  Special: -1 indicates unlabeled/unknown (these rows are skipped)
+
+CALIBRATION PSEUDOCODE:
+  FUNCTION calibrate_on_jigsaw(train_csv_path, limit_rows=2000):
+    y_true = []    # ground truth binary labels
+    y_pred = []    # predicted probabilities
+    
+    FOR each row in train_csv_path (up to limit_rows):
+      IF all labels are -1:
+        CONTINUE  # skip unlabeled rows
+      
+      comment = row.comment_text
+      pred_prob = toxicity_probability(model.predict(comment))
+      y_pred.append(pred_prob)
+      
+      # Convert multi-label to binary: 1 if ANY toxicity label is 1, else 0
+      true_label = 1 if max(row.toxic, row.severe_toxic, row.obscene, 
+                             row.threat, row.insult, row.identity_hate) > 0 else 0
+      y_true.append(true_label)
+    
+    # Find optimal threshold
+    best_accuracy = -1.0
+    best_threshold = 0.5
+    
+    FOR threshold in [0.05, 0.06, 0.07, ..., 0.95]:
+      accuracy = compute_accuracy(y_true, y_pred, threshold)
+      IF accuracy > best_accuracy:
+        best_accuracy = accuracy
+        best_threshold = threshold
+    
+    # Compute calibration bias
+    mean_true = mean(y_true)
+    mean_pred = mean(y_pred)
+    calibration_bias = mean_true - mean_pred
+    
+    SET calibrated_threshold = best_threshold
+    SET calibration_bias = calibration_bias
+    
+    RETURN {
+      rows_used: len(y_true),
+      best_threshold: best_threshold,
+      train_accuracy: best_accuracy,
+      calibration_bias: calibration_bias
+    }
+  END
+
+EVALUATION PSEUDOCODE:
+  FUNCTION evaluate_on_jigsaw(test_csv_path, limit_rows=2000):
+    y_true = []
+    y_pred = []
+    
+    FOR each row in test_csv_path (up to limit_rows):
+      IF all labels are -1:
+        CONTINUE  # skip unlabeled rows
+      
+      comment = row.comment_text
+      pred_prob = toxicity_probability(model.predict(comment))
+      y_pred.append(pred_prob)
+      
+      true_label = 1 if max(...toxicity labels...) > 0 else 0
+      y_true.append(true_label)
+    
+    # Compute metrics using calibrated threshold
+    TP = FP = FN = 0
+    
+    FOR i in [0..len(y_true)]:
+      predicted_label = 1 if y_pred[i] >= calibrated_threshold else 0
+      true_label = y_true[i]
+      
+      IF predicted_label == 1 AND true_label == 1:
+        TP += 1
+      ELSE IF predicted_label == 1 AND true_label == 0:
+        FP += 1
+      ELSE IF predicted_label == 0 AND true_label == 1:
+        FN += 1
+    
+    accuracy = (TP + TN) / (TP + TN + FP + FN)
+    precision = TP / (TP + FP)  # if denominator > 0
+    recall = TP / (TP + FN)     # if denominator > 0
+    f1 = 2 * precision * recall / (precision + recall)  # if denominator > 0
+    
+    RETURN {
+      rows_used: len(y_true),
+      accuracy: accuracy,
+      precision: precision,
+      recall: recall,
+      f1: f1,
+      threshold: calibrated_threshold
+    }
+  END
+
+
+5.1) JIGSAW TRAIN/TEST SPLIT EVALUATION
+--------------------------------------
+PURPOSE:
+  - Divide a single Jigsaw dataset into training and held-out test sets
+  - Calibrate the model on training split
+  - Evaluate on the held-out split
+
+PSEUDOCODE:
+  FUNCTION calibrate_on_jigsaw_split(csv_path, test_ratio=0.2, limit_rows=2000, seed=42):
+    rows = load_rows(csv_path, require_labels=True, limit_rows=limit_rows)
+    shuffle(rows, seed)
+    
+    split_index = max(1, int(len(rows) * (1.0 - test_ratio)))
+    train_rows = rows[:split_index]
+    test_rows = rows[split_index:]
+    
+    IF test_rows is empty:
+      RAISE ValueError("Test split is empty")
+    
+    train_stats = calibrate_rows(train_rows)
+    test_stats = evaluate_rows(test_rows)
+    
+    RETURN {
+      rows_total: len(rows),
+      train_rows: len(train_rows),
+      test_rows: len(test_rows),
+      split_ratio: test_ratio,
+      seed: seed,
+      train_stats: train_stats,
+      test_stats: test_stats,
+    }
+  END
+
+
+6) HINGLISH (HINDI-ENGLISH MIX) PIPELINE
+-----------------------------------------
+PURPOSE: Accept and analyze comments written in Hinglish, output results using original Hindi words
+
+DETECTION:
+  FUNCTION is_hinglish(text):
+    words = split_and_clean(text)  # get unique words, lowercase, remove punctuation
+    
+    IF len(words) == 0:
+      RETURN false
+    
+    hinglish_hits = 0
+    FOR each word in words:
+      IF word in HINGLISH_DICTIONARY:
+        hinglish_hits += 1
+    
+    ratio = hinglish_hits / len(words)
+    RETURN (ratio >= 0.20)  # threshold: 20% of words must be in Hinglish dictionary
+  END
+
+WORD-BY-WORD TRANSLATION:
+  FUNCTION translate_hinglish_word_by_word(hinglish_text):
+    tokens = tokenize(hinglish_text)  # preserve punctuation
+    mapped_tokens = []
+    word_mappings = []
+    
+    FOR each token in tokens:
+      cleaned = remove_punctuation_lowercase(token)
+      
+      IF cleaned is empty:
+        mapped_tokens.append(token)  # preserve punctuation
+        CONTINUE
+      
+      # Try manual dictionary first (faster, more reliable)
+      english_word = HINGLISH_TO_ENGLISH_DICT.get(cleaned, None)
+      
+      IF english_word is None:
+        # Fallback to OPUS-MT API for unknown words
+        english_word = call_opus_mt_api(cleaned)
+        
+        IF english_word is None:
+          english_word = cleaned  # if API fails, keep original
+      
+      mapped_tokens.append(english_word)
+      word_mappings.append({
+        source_word: token,      # original with punctuation
+        english_word: english_word
+      })
+    
+    translated_text = join(mapped_tokens, " ")
+    RETURN translated_text, word_mappings
+  END
+
+OPUS-MT API CALL:
+  FUNCTION call_opus_mt_api(hindi_word):
+    url = "https://api-inference.huggingface.co/models/Helsinki-NLP/opus-mt-hi-en"
+    payload = json.dumps({ inputs: hindi_word })
+    
+    TRY:
+      response = http_post(url, payload, timeout=4_seconds)
+      result = json_parse(response)
+      
+      IF result[0]["translation_text"] exists:
+        RETURN result[0]["translation_text"].strip().lower()
+    
+    CATCH URLError, HTTPError, TimeoutError, JSONDecodeError:
+      # API unreachable or rate-limited
+      RETURN None
+    
+    RETURN None
+  END
+
+HINGLISH ANALYSIS:
+  FUNCTION analyze_hinglish_comment(hinglish_text):
+    # Translate to English
+    translated_text, word_mappings = translate_hinglish_word_by_word(hinglish_text)
+    
+    # Get sentence-level toxicity
+    class_scores = model.predict(translated_text)
+    severity = severity_score(translated_text)
+    is_toxic = (toxicity_probability(class_scores) >= calibrated_threshold)
+    
+    # Find most toxic word
+    best_word = ""
+    best_score = -1.0
+    
+    FOR each mapping in word_mappings:
+      english_word = mapping.english_word
+      word_scores = model.predict(english_word)
+      word_toxicity = toxicity_probability(word_scores)
+      
+      IF word_toxicity > best_score:
+        best_score = word_toxicity
+        best_word = mapping.source_word  # use ORIGINAL Hindi word for highlighting
+    
+    RETURN {
+      input_text: hinglish_text,
+      language_path: "hinglish_to_english",
+      translated_text: translated_text,
+      word_mappings: word_mappings,
+      class_scores: class_scores,
+      toxicity_probability: computed_probability,
+      severity_score_0_to_100: severity,
+      is_toxic: is_toxic,
+      most_toxic_word: best_word,      # Hindi word for highlighting
+      word_toxicity_impact: best_score
+    }
+  END
+
+
+7) ENGLISH ANALYSIS (NON-HINGLISH)
+-----------------------------------
+FUNCTION analyze_english_comment(english_text):
+  class_scores = model.predict(english_text)
+  severity = severity_score(english_text)
+  is_toxic = (toxicity_probability(class_scores) >= calibrated_threshold)
+  
+  most_toxic_word, impact = highlight_most_toxic_word(english_text)
+  
+  RETURN {
+    input_text: english_text,
+    language_path: "english",
+    class_scores: class_scores,
+    toxicity_probability: computed_probability,
+    severity_score_0_to_100: severity,
+    is_toxic: is_toxic,
+    most_toxic_word: most_toxic_word,
+    word_toxicity_impact: impact
+  }
+END
+
+
+8) INTERACTIVE TEST RUNNER
+---------------------------
+PURPOSE: User-friendly interface for testing toxicity analyzer
+
+PSEUDOCODE:
+  FUNCTION main():
+    # Parse command-line arguments
+    train_csv = argument("--train_csv", default: "tests/dummy_data/jigsaw-toxic-comment-classification-challenge/train.csv")
+    test_csv = argument("--test_csv", default: "tests/dummy_data/jigsaw-toxic-comment-classification-challenge/test.csv")
+    model_name = argument("--model_name", default: "unbiased", choices: [original, unbiased, multilingual, original-small, unbiased-small])
+    device = argument("--device", default: "cpu")
+    calibration_limit = argument("--calibration_limit", default: 500)
+    eval_limit = argument("--eval_limit", default: 500)
+    
+    # Initialize model
+    analyzer = EnhancedDetoxify(model_type=model_name, device=device)
+    
+    # Calibration phase
+    IF train_csv file exists:
+      print "Calibrating on training data..."
+      calibration_stats = analyzer.calibrate_on_jigsaw(train_csv, limit_rows=calibration_limit)
+      print_formatted("=== Calibration Results ===", calibration_stats)
+    ELSE:
+      print "Train CSV not found, skipping calibration"
+    
+    # Evaluation phase
+    IF test_csv file exists:
+      print "Evaluating on test data..."
+      eval_stats = analyzer.evaluate_on_jigsaw(test_csv, limit_rows=eval_limit)
+      print_formatted("=== Evaluation Results ===", eval_stats)
+    ELSE:
+      print "Test CSV not found, skipping evaluation"
+    
+    # Interactive phase
+    print "Interactive Analyzer Started. Type 'exit' to quit."
+    LOOP:
+      comment = prompt("Enter comment: ")
+      
+      IF comment.lower() == "exit":
+        print "Exiting analyzer"
+        BREAK
+      
+      IF comment is empty:
+        print "Please enter a non-empty comment"
+        CONTINUE
+      
+      # Analyze (auto-detects English vs Hinglish)
+      result = analyzer.analyze_comment(comment)
+      print_formatted_json(result, ensure_ascii=false)  # support Unicode for Hindi
+  END
+
+
+9) HINGLISH-TO-ENGLISH DICTIONARY
+----------------------------------
+Manual dictionary accelerates translation for common Hinglish words:
+
+tu, tum, aap → you
+mai, main → i
+mera → my
+teri, tera → your
+ye, yah → this
+hai, ho → is/are
+tha, thi → was
+kya → what
+kyun → why
+mat → don't
+bekaar → useless
+bakwas → nonsense
+ganda → dirty
+ghatiya → worst
+bewakoof → idiot
+pagal → crazy
+saala, harami → bastard
+chutiya → idiot
+madarchod → motherfucker
+bhenchod → sisterfucker
+[...and many more...]
+
+Fallback: Use OPUS-MT API for words not in dictionary
+
+
+10) OUTPUT FORMAT (JSON)
+------------------------
+ENGLISH ANALYSIS:
+{
+  "input_text": "original comment",
+  "language_path": "english",
+  "class_scores": {
+    "toxicity": 0.95,
+    "severe_toxicity": 0.85,
+    "obscene": 0.70,
+    "threat": 0.10,
+    "insult": 0.80,
+    "identity_attack": 0.05
+  },
+  "toxicity_probability": 0.6850,
+  "severity_score_0_to_100": 68.50,
+  "is_toxic": true,
+  "most_toxic_word": "badword",
+  "word_toxicity_impact": 0.3200
+}
+
+HINGLISH ANALYSIS:
+{
+  "input_text": "original hinglish comment",
+  "language_path": "hinglish_to_english",
+  "translated_text": "translated english version",
+  "word_mappings": [
+    { "source_word": "hindi_word1", "english_word": "english_word1" },
+    { "source_word": "hindi_word2", "english_word": "english_word2" }
+  ],
+  "class_scores": {...},
+  "toxicity_probability": 0.5500,
+  "severity_score_0_to_100": 55.00,
+  "is_toxic": true,
+  "most_toxic_word": "hindi_word_to_highlight",
+  "word_toxicity_impact": 0.2500
+}
+
+
+11) FILES CREATED/MODIFIED
+---------------------------
+1. enhanced_detoxify.py
+   - New EnhancedDetoxify class with all features
+   - ~350 lines of code
+   - Main methods:
+     * severity_score(scores) - compute 0-100 severity
+     * highlight_most_toxic_word(text) - find most toxic word
+     * calibrate_on_jigsaw(csv_path) - train on Jigsaw data
+     * evaluate_on_jigsaw(csv_path) - test on Jigsaw data
+     * is_hinglish(text) - detect Hinglish
+     * translate_hinglish_word_by_word(text) - word-by-word translation
+     * analyze_comment(text) - main analysis function (auto-detects language)
+
+2. test_run.py
+   - Interactive test runner
+   - Calibrates on Jigsaw training data
+   - Evaluates on Jigsaw test data
+   - Runs interactive loop for user analysis
+   - ~70 lines of code
+
+3. ENHANCEMENT_PSEUDOCODE.txt
+   - This file
+   - Complete documentation with pseudocode for all features
+
+
+12) DEPENDENCIES
+-----------------
+- torch >= 2.0
+- transformers >= 3.0
+- sentencepiece >= 0.1.94
+- (For OPUS-MT API: requests via urllib, JSON parsing)
+- Python >= 3.9
+
+
+13) EXPECTED PERFORMANCE (on Jigsaw data)
+------------------------------------------
+With "unbiased" model on 500 training + 500 test rows:
+- Training Accuracy: ~75-82%
+- Test Accuracy: ~72-80%
+- Precision: ~0.70-0.75
+- Recall: ~0.68-0.78
+- F1-Score: ~0.72-0.78
+
+Moderate/high toxic label rule:
+- severity_score >= 34 → binary label 1
+- severity_score < 34 → binary label 0
+- This label is used for evaluating split dataset accuracy on Jigsaw
+
+(Exact numbers depend on calibration threshold and model type)
+
+
+14) USAGE EXAMPLES
+------------------
+# Run with defaults (unbiased model, CPU, 500 rows each)
+python test_run.py
+
+# Use multilingual model with GPU
+python test_run.py --model_name multilingual --device cuda
+
+# Use custom data paths and limits
+python test_run.py --train_csv path/to/train.csv --test_csv path/to/test.csv --calibration_limit 2000 --eval_limit 2000
+
+# Interactive analysis (after calibration)
+Enter comment: This is a normal comment
+> Returns: severity 5.23, non-toxic, most toxic word: "none"
+
+Enter comment: tu saala bewakoof
+> Detects Hinglish, translates to "you bastard idiot"
+> Returns: severity 82.45, toxic, most toxic word: "saala" (highlighted in original)
+
+Enter comment: exit
+> Exits program
+================================================================================

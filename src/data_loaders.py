@@ -9,13 +9,26 @@ from tqdm import tqdm
 class JigsawData(Dataset):
     """Base dataloader for the Jigsaw Toxic Comment Classification Challenges."""
 
-    def __init__(self, train_csv_file, test_csv_file, train=True, add_test_labels=False):
+    def __init__(self, train_csv_file, test_csv_file=None, train=True, add_test_labels=False, split_ratio=0.0, split_seed=42):
+        self.split_ratio = split_ratio
+        self.split_seed = split_seed
         if train:
             self.train_set_pd = self.load_data(train_csv_file)
+            if 0.0 < self.split_ratio < 1.0:
+                self.train_set_pd = self.train_set_pd.sample(frac=1, random_state=self.split_seed).reset_index(drop=True)
+                split_index = int(len(self.train_set_pd) * (1.0 - self.split_ratio))
+                self.train_set_pd = self.train_set_pd.iloc[:split_index].reset_index(drop=True)
             self.train_set = datasets.Dataset.from_pandas(self.train_set_pd)
             self.data = self.train_set
         else:
-            self.data = self.load_val(test_csv_file, add_labels=add_test_labels)
+            if 0.0 < self.split_ratio < 1.0:
+                full_df = self.load_data(train_csv_file)
+                full_df = full_df.sample(frac=1, random_state=self.split_seed).reset_index(drop=True)
+                split_index = int(len(full_df) * (1.0 - self.split_ratio))
+                val_df = full_df.iloc[split_index:].reset_index(drop=True)
+                self.data = datasets.Dataset.from_pandas(val_df)
+            else:
+                self.data = self.load_val(test_csv_file, add_labels=add_test_labels)
 
         self.train = train
 
@@ -82,12 +95,16 @@ class JigsawDataOriginal(JigsawData):
         train=True,
         add_test_labels=True,
         classes=["toxic"],
+        split_ratio=0.0,
+        split_seed=42,
     ):
         super().__init__(
             train_csv_file=train_csv_file,
             test_csv_file=test_csv_file,
             train=train,
             add_test_labels=add_test_labels,
+            split_ratio=split_ratio,
+            split_seed=split_seed,
         )
         self.classes = classes
 
@@ -120,12 +137,14 @@ class JigsawDataBias(JigsawData):
         classes=["toxic"],
         identity_classes=["female"],
         soft_labels=False,
+        split_ratio=0.0,
+        split_seed=42,
     ):
         self.classes = classes
         self.soft_labels = soft_labels
         self.identity_classes = identity_classes
 
-        super().__init__(train_csv_file=train_csv_file, test_csv_file=test_csv_file, train=train)
+        super().__init__(train_csv_file=train_csv_file, test_csv_file=test_csv_file, train=train, split_ratio=split_ratio, split_seed=split_seed)
         if train:
             if compute_bias_weights:
                 self.weights = self.compute_weigths(self.train_set_pd)
@@ -196,9 +215,11 @@ class JigsawDataMultilingual(JigsawData):
         test_csv_file="jigsaw_data/multilingual_challenge/validation.csv",
         train=True,
         classes=["toxic"],
+        split_ratio=0.0,
+        split_seed=42,
     ):
         self.classes = classes
-        super().__init__(train_csv_file=train_csv_file, test_csv_file=test_csv_file, train=train)
+        super().__init__(train_csv_file=train_csv_file, test_csv_file=test_csv_file, train=train, split_ratio=split_ratio, split_seed=split_seed)
 
     def __getitem__(self, index):
         meta = {}

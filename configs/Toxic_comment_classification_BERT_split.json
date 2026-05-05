@@ -1,0 +1,41 @@
+{
+    "name": "Jigsaw_BERT_split",
+    "n_gpu": 1,
+    "batch_size": 10,
+    "accumulate_grad_batches": 3,
+    "loss": "binary_cross_entropy",
+    "arch": {
+        "type": "BERT",
+        "args": {
+            "num_classes": 6,
+            "model_type": "bert-base-uncased",
+            "model_name": "BertForSequenceClassification",
+            "tokenizer_name": "BertTokenizer"
+        }
+    },
+    "dataset": {
+        "type": "JigsawDataOriginal",
+        "args": {
+            "train_csv_file": "train.csv",
+            "split_ratio": 0.2,
+            "split_seed": 42,
+            "add_test_labels": false,
+            "classes": [
+                "toxicity",
+                "severe_toxicity",
+                "obscene",
+                "threat",
+                "insult",
+                "identity_attack"
+            ]
+        }
+    },
+    "optimizer": {
+        "type": "Adam",
+        "args": {
+            "lr": 3e-5,
+            "weight_decay": 3e-6,
+            "amsgrad": true
+        }
+    }
+}
